@@ -123,21 +123,41 @@ function shuffle(arr) {
   return a;
 }
 
-// 3~6명은 역할이 한쪽으로 쏠리지 않도록 고정 배정을 쓴다.
-// 7명부터는 마피아 = floor(총원/3), 의사 = floor(남은 인원/5), 경찰 = round(의사/2),
-// 시민 = 나머지. (마피아·의사는 버림, 경찰만 반올림)
-function computeRoleCounts(total) {
-  if (total === 3) return { mafiaCount: 1, doctorCount: 1, policeCount: 0, citizenCount: 1 };
-  if (total === 4) return { mafiaCount: 1, doctorCount: 1, policeCount: 1, citizenCount: 1 };
-  if (total === 5) return { mafiaCount: 1, doctorCount: 1, policeCount: 1, citizenCount: 2 };
-  if (total === 6) return { mafiaCount: 1, doctorCount: 1, policeCount: 1, citizenCount: 3 };
+// 기본 마피아 수: 약 8명당 1명(반올림, 최소 1명).
+// 3~11명 1명, 12~19명 2명, 20~27명 3명, 28~35명 4명 ...
+// (예전 규칙인 3명당 1명은 시뮬레이션에서 마피아 승률이 80~100%로 너무 높았다.)
+function defaultMafiaCount(total) {
+  return Math.max(1, Math.round(total / 8));
+}
 
-  const mafiaCount = Math.floor(total / 3);
-  const remaining = total - mafiaCount;
-  const doctorCount = Math.floor(remaining / 5);
-  const policeCount = Math.round(doctorCount / 2);
-  const citizenCount = Math.max(0, remaining - doctorCount - policeCount);
-  return { mafiaCount, doctorCount, policeCount, citizenCount };
+// 마피아가 시작하자마자 이기지 않도록, 마피아는 마피아가 아닌 사람보다 적어야 한다.
+function maxMafiaCount(total) {
+  return Math.max(1, Math.floor((total - 1) / 2));
+}
+
+// 관리자가 정한 마피아 수(없으면 기본값)를 인원에 맞게 1 ~ 최대치 사이로 맞춘다.
+function resolveMafiaCount(total, mafiaSetting) {
+  const wanted = Number.isInteger(mafiaSetting) ? mafiaSetting : defaultMafiaCount(total);
+  return Math.min(Math.max(1, wanted), maxMafiaCount(total));
+}
+
+// 의사/경찰 수: 3~6명은 고정 배정, 7명부터는 의사 = floor((총원 - floor(총원/3))/5),
+// 경찰 = round(의사/2). 마피아 수를 바꿔도 의사·경찰 수는 이 규칙 그대로 두고 시민 수만
+// 달라진다. 자리가 모자라면 시민 → 경찰 → 의사 순으로 줄인다.
+function computeRoleCounts(total, mafiaSetting) {
+  const fixed = { 3: [1, 0], 4: [1, 1], 5: [1, 1], 6: [1, 1] };
+  let doctorCount, policeCount;
+  if (fixed[total]) {
+    [doctorCount, policeCount] = fixed[total];
+  } else {
+    doctorCount = Math.floor((total - Math.floor(total / 3)) / 5);
+    policeCount = Math.round(doctorCount / 2);
+  }
+  const mafiaCount = resolveMafiaCount(total, mafiaSetting);
+  let citizenCount = total - mafiaCount - doctorCount - policeCount;
+  while (citizenCount < 0 && policeCount > 0) { policeCount--; citizenCount++; }
+  while (citizenCount < 0 && doctorCount > 0) { doctorCount--; citizenCount++; }
+  return { mafiaCount, doctorCount, policeCount, citizenCount: Math.max(0, citizenCount) };
 }
 
 function roleLabel(role) {
@@ -457,6 +477,9 @@ $("formCreateGame").addEventListener("submit", async (e) => {
       winner: null,
       winnerTrigger: null,
       revealDeadline: null,
+      joinLocked: false, // 게임 시작 버튼을 누르는 순간부터 새 참가를 막는다
+      mafiaCountSetting: null, // null이면 인원에 맞는 기본 마피아 수
+      playerIds: [], // 게임 시작 때 역할을 받은 참가자 id 목록
       createdAt: firebase.firestore.FieldValue.serverTimestamp(),
     });
 
@@ -520,6 +543,8 @@ $("formReconnectAdmin").addEventListener("submit", (e) => {
 /* ------------------------------------------------------------
    게임 참가 (플레이어)
    ------------------------------------------------------------ */
+const NOT_JOINABLE_MSG =
+  "이미 시작된 게임에는 새로 참가할 수 없습니다. 기존에 사용했던 이름으로 입력하면 다시 들어올 수 있어요.";
 $("formJoinGame").addEventListener("submit", async (e) => {
   e.preventDefault();
   const code = $("inputCode").value.trim();
@@ -556,18 +581,36 @@ $("formJoinGame").addEventListener("submit", async (e) => {
       return;
     }
 
-    if (game.status !== "lobby") {
-      $("joinError").textContent = "이미 시작된 게임에는 새로 참가할 수 없습니다. 기존에 사용했던 이름으로 입력하면 다시 들어올 수 있어요.";
+    if (game.status !== "lobby" || game.joinLocked) {
+      $("joinError").textContent = NOT_JOINABLE_MSG;
       $("btnJoinGame").disabled = false;
       return;
     }
 
-    const playerRef = await gameRef.collection("players").add({
-      name,
-      role: null,
-      alive: true,
-      joinedAt: firebase.firestore.FieldValue.serverTimestamp(),
-    });
+    // 게임 문서를 읽고 참가자를 추가하는 것을 하나의 트랜잭션으로 묶는다. 그 사이에 관리자가
+    // 게임을 시작하면(joinLocked/status 변경) 트랜잭션이 다시 실행되어 참가가 거절된다.
+    // 그래서 시작 버튼을 누르는 순간 끼어든 "역할 없는 참가자"가 생기지 않는다.
+    const playerRef = gameRef.collection("players").doc();
+    try {
+      await db.runTransaction(async (tx) => {
+        const fresh = await tx.get(gameRef);
+        const g = fresh.exists ? fresh.data() : null;
+        if (!g || g.status !== "lobby" || g.joinLocked) throw new Error(NOT_JOINABLE_MSG);
+        tx.set(playerRef, {
+          name,
+          role: null,
+          alive: true,
+          joinedAt: firebase.firestore.FieldValue.serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      if (err.message === NOT_JOINABLE_MSG) {
+        $("joinError").textContent = NOT_JOINABLE_MSG;
+        $("btnJoinGame").disabled = false;
+        return;
+      }
+      throw err;
+    }
 
     saveSession({ code, role: "player", playerId: playerRef.id, name });
     startPlayerSession(code, playerRef.id);
@@ -622,7 +665,8 @@ function startAdminSession(code) {
 
   const rerender = () => {
     if (!latestGame) return;
-    renderAdmin(code, latestGame, latestPlayers);
+    const strays = new Set(strayPlayers(latestGame, latestPlayers).map((p) => p.id));
+    renderAdmin(code, latestGame, latestPlayers.filter((p) => !strays.has(p.id)));
     maybeAutoAdvance();
   };
   adminRerenderFn = rerender;
@@ -646,6 +690,16 @@ function startAdminSession(code) {
     const alivePlayers = aliveList(players);
 
     let action = null;
+
+    // 게임 시작 때 역할을 받지 않은 참가자(게임 도중 새 이름으로 끼어든 사람)는 지운다.
+    // 이런 사람이 남아 있으면 투표 인원에 잘못 포함되어 진행이 멈추거나 승패가 틀어진다.
+    const strays = strayPlayers(game, players);
+    if (strays.length > 0) {
+      runAdminAction(() =>
+        Promise.all(strays.map((p) => gameRef(code).collection("players").doc(p.id).delete()))
+      );
+      return;
+    }
 
     if (game.phase === "day" && (game.daySubphase === "vote" || game.daySubphase === "revote")) {
       const votedCount = Object.keys(game.votes || {}).length;
@@ -726,6 +780,14 @@ function startAdminSession(code) {
     });
 }
 
+// 게임이 시작된 뒤 playerIds(시작 때 역할을 받은 사람)에 없는 참가자 목록.
+// playerIds가 없는 예전 게임 문서에서는 아무도 지우지 않는다.
+function strayPlayers(game, players) {
+  if (game.status === "lobby" || !Array.isArray(game.playerIds) || game.playerIds.length === 0) return [];
+  const ids = new Set(game.playerIds);
+  return players.filter((p) => !ids.has(p.id));
+}
+
 function gameRef(code) {
   return db.collection("games").doc(code);
 }
@@ -777,6 +839,7 @@ function renderAdmin(code, game, players) {
         <div class="code-display">${game.code}</div>
         <p class="center-text sub-text">목표 인원: ${game.maxPlayers}명 · 현재 참가: ${players.length}명</p>
         <ul class="lobby-list" id="lobbyPlayerList"></ul>
+        ${renderRoleSetup(game, players.length)}
         <button class="big-btn" id="btnStartGame" ${players.length < 3 ? "disabled" : ""}>
           ${players.length < 3 ? "최소 3명 필요" : "🎬 게임 시작하기"}
         </button>
@@ -790,7 +853,16 @@ function renderAdmin(code, game, players) {
       true
     );
     wireLobbyEditButtons(list, code, players);
-    $("btnStartGame").addEventListener("click", () => startGame(code, players));
+    wireRoleSetup(code, game, players.length);
+    $("btnStartGame").addEventListener("click", () => {
+      const btn = $("btnStartGame");
+      btn.disabled = true;
+      startGame(code, game.mafiaCountSetting).catch((err) => {
+        console.error(err);
+        alert("게임 시작 중 오류가 발생했습니다: " + err.message);
+        btn.disabled = false;
+      });
+    });
     return;
   }
 
@@ -809,7 +881,7 @@ function renderAdmin(code, game, players) {
         </div>
       </div>
       <hr class="thin-divider" />
-      ${renderEndedGrid(players)}
+      ${renderEndedGrid(players, true)}
     `;
 
     // 게임이 완전히 끝났으므로 홈으로 가든 새 게임을 만들든 이 방은 완전히 삭제한다.
@@ -867,9 +939,68 @@ function renderAdmin(code, game, players) {
   wireAdminControlPanel(code, game, players);
 }
 
-async function startGame(code, players) {
-  if (players.length < 3) return;
-  const { mafiaCount, doctorCount, policeCount, citizenCount } = computeRoleCounts(players.length);
+// 관리자 대기실의 역할 구성 박스: 기본 마피아 수를 보여주고, 시작 전에 −/+ 로 바꿀 수 있다.
+// 정한 값은 게임 문서(mafiaCountSetting)에 저장해서 다시 그려지거나 재접속해도 유지된다.
+function renderRoleSetup(game, total) {
+  if (total < 3) {
+    return `<div class="role-setup sub-text">3명 이상 모이면 역할 구성이 표시됩니다.</div>`;
+  }
+  const c = computeRoleCounts(total, game.mafiaCountSetting);
+  const def = resolveMafiaCount(total, null);
+  const max = maxMafiaCount(total);
+  const isCustom = Number.isInteger(game.mafiaCountSetting) && c.mafiaCount !== def;
+  return `
+    <div class="role-setup">
+      <div class="role-setup-mafia">
+        <span class="role-setup-label">🔪 마피아</span>
+        <button type="button" class="role-step-btn" id="btnMafiaMinus" ${c.mafiaCount <= 1 ? "disabled" : ""}>−</button>
+        <span class="role-setup-num">${c.mafiaCount}명</span>
+        <button type="button" class="role-step-btn" id="btnMafiaPlus" ${c.mafiaCount >= max ? "disabled" : ""}>+</button>
+        ${
+          isCustom
+            ? `<button type="button" class="role-reset-btn" id="btnMafiaReset">기본값(${def}명)으로</button>`
+            : `<span class="sub-text">(기본값)</span>`
+        }
+      </div>
+      <div class="sub-text">💉 의사 ${c.doctorCount}명 · 🔍 경찰 ${c.policeCount}명 · 🙂 시민 ${c.citizenCount}명</div>
+    </div>
+  `;
+}
+
+function wireRoleSetup(code, game, total) {
+  if (total < 3) return;
+  const current = computeRoleCounts(total, game.mafiaCountSetting).mafiaCount;
+  const setMafia = (value) =>
+    gameRef(code)
+      .update({ mafiaCountSetting: value })
+      .catch((err) => alert("마피아 수 변경 중 오류가 발생했습니다: " + err.message));
+  const minus = $("btnMafiaMinus");
+  const plus = $("btnMafiaPlus");
+  const reset = $("btnMafiaReset");
+  if (minus) minus.addEventListener("click", () => setMafia(Math.max(1, current - 1)));
+  if (plus) plus.addEventListener("click", () => setMafia(Math.min(maxMafiaCount(total), current + 1)));
+  if (reset) reset.addEventListener("click", () => setMafia(null));
+}
+
+async function startGame(code, mafiaSetting) {
+  // 1) 새 참가를 먼저 잠근다. 2) 그 뒤에 참가자 명단을 서버에서 다시 읽는다.
+  // 화면에 보이던 명단은 몇 백 ms 늦을 수 있어서, 그 틈에 들어온 사람이 역할 없이
+  // 게임에 끼는 일이 없도록 잠근 뒤의 최신 명단으로 역할을 나눈다.
+  await gameRef(code).update({ joinLocked: true });
+  let players;
+  try {
+    const snap = await gameRef(code).collection("players").orderBy("joinedAt", "asc").get();
+    players = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  } catch (err) {
+    await gameRef(code).update({ joinLocked: false });
+    throw err;
+  }
+  if (players.length < 3) {
+    await gameRef(code).update({ joinLocked: false });
+    alert("최소 3명이 있어야 시작할 수 있습니다.");
+    return;
+  }
+  const { mafiaCount, doctorCount, policeCount, citizenCount } = computeRoleCounts(players.length, mafiaSetting);
   const roles = [
     ...Array(mafiaCount).fill("mafia"),
     ...Array(doctorCount).fill("doctor"),
@@ -884,6 +1015,9 @@ async function startGame(code, players) {
     batch.update(ref, { role: shuffledRoles[i], alive: true });
   });
   batch.update(gameRef(code), {
+    // 역할을 받은 참가자 목록. 이 목록에 없는 사람은 게임 도중에 끼어든 것이므로
+    // 관리자 화면이 자동으로 지우고, 그 학생 화면은 처음 화면으로 돌려보낸다.
+    playerIds: players.map((p) => p.id),
     status: "playing",
     phase: "day",
     daySubphase: "vote",
@@ -895,7 +1029,12 @@ async function startGame(code, players) {
     policeCandidates: [],
     policeChecks: {},
   });
-  await batch.commit();
+  try {
+    await batch.commit();
+  } catch (err) {
+    await gameRef(code).update({ joinLocked: false }).catch(() => {});
+    throw err;
+  }
 }
 
 // 게임이 시작된 뒤에도 화면 상단에서 참가 코드를 계속 확인할 수 있도록 표시한다.
@@ -1317,6 +1456,31 @@ function currentVoteContext(game, players) {
 // 밤에는 마피아의 최다 득표 대상을 연한 빨강, 의사가 살리려는 대상을 연한 초록으로
 // (초록이 우선) 카드 배경에 표시하고, 경찰이 조사한 대상은 역할 글씨를 진한 노랑으로
 // 표시한다. 이 색 표시는 그 단계가 지나도 밤이 끝날 때까지 계속 남아있다.
+// 관리자 화면 전용: 마피아 팀과 시민 팀(경찰 → 의사 → 시민 순)으로 나눈다.
+// 참가자 화면은 역할이 드러나지 않도록 계속 참가 순서(섞인 상태)로 보여준다.
+const ADMIN_ROLE_ORDER = { mafia: 0, police: 1, doctor: 2, citizen: 3 };
+function splitTeamsForAdmin(players) {
+  const order = (p) => ADMIN_ROLE_ORDER[p.role] ?? 4;
+  const sorted = players
+    .map((p, i) => ({ p, i }))
+    .sort((a, b) => order(a.p) - order(b.p) || a.i - b.i)
+    .map((x) => x.p);
+  return {
+    mafia: sorted.filter((p) => p.role === "mafia"),
+    citizens: sorted.filter((p) => p.role !== "mafia"),
+  };
+}
+
+function renderAdminTeamGrids(players, cardFn) {
+  const { mafia, citizens } = splitTeamsForAdmin(players);
+  return `
+    <div class="admin-team-label mafia">🔪 마피아 팀 (${mafia.length}명)</div>
+    <div class="admin-live-grid">${mafia.map(cardFn).join("")}</div>
+    <div class="admin-team-label citizen">🙂 시민 팀 · 경찰·의사·시민 (${citizens.length}명)</div>
+    <div class="admin-live-grid">${citizens.map(cardFn).join("")}</div>
+  `;
+}
+
 function renderAdminLiveGrid(game, players) {
   const alive = aliveList(players);
   const { voteMap, candidates } = currentVoteContext(game, players);
@@ -1338,8 +1502,7 @@ function renderAdminLiveGrid(game, players) {
     redIds = new Set(topVoted(tally(game.votes || {}, game.voteCandidates || alive.map((p) => p.id))));
   }
 
-  const cards = players
-    .map((p) => {
+  const cardFn = (p) => {
       const isDead = !p.alive;
       let footer;
       if (isDead) {
@@ -1379,17 +1542,16 @@ function renderAdminLiveGrid(game, players) {
           <div class="avc-footer">${footer}</div>
         </div>
       `;
-    })
-    .join("");
+  };
 
-  return `<div class="admin-live-grid">${cards}</div>`;
+  return renderAdminTeamGrids(players, cardFn);
 }
 
 // 게임 완전 종료 화면에서 쓰는 참가자 명단: 실시간 득표 표시 없이, 역할과
 // 생존/탈락 여부만 관리자 실시간 그리드와 같은 모양(7열, 아이콘 왼쪽)으로 보여준다.
-function renderEndedGrid(players) {
-  const cards = players
-    .map((p) => {
+// byTeam이 true면(관리자 종료 화면) 마피아 팀 / 시민 팀으로 나눠 보여준다.
+function renderEndedGrid(players, byTeam = false) {
+  const cardFn = (p) => {
       const isDead = !p.alive;
       const icon = isDead ? "💀" : adminRoleIcon(p.role);
       const cardClass = `admin-vote-card${isDead ? " dead" : ""}`;
@@ -1403,10 +1565,10 @@ function renderEndedGrid(players) {
           <div class="avc-footer">${isDead ? "탈락" : "생존"}</div>
         </div>
       `;
-    })
-    .join("");
+  };
 
-  return `<div class="admin-live-grid">${cards}</div>`;
+  if (byTeam) return renderAdminTeamGrids(players, cardFn);
+  return `<div class="admin-live-grid">${players.map(cardFn).join("")}</div>`;
 }
 
 function renderAdminControlPanel(code, game, players) {
@@ -1746,6 +1908,17 @@ function startPlayerSession(code, playerId) {
   const rerender = () => {
     if (!latestGame) return;
     const me = latestPlayers.find((p) => p.id === playerId);
+    if (me && strayPlayers(latestGame, [me]).length > 0) {
+      // 게임 시작 뒤에 새 이름으로 들어온 경우: 참가자 기록을 지우고 처음 화면으로 돌려보낸다.
+      if (playerUnsubGame) playerUnsubGame();
+      if (playerUnsubPlayers) playerUnsubPlayers();
+      if (playerTickInterval) clearInterval(playerTickInterval);
+      gameRef(code).collection("players").doc(playerId).delete().catch(() => {});
+      clearSession();
+      showScreen("screen-home");
+      alert(NOT_JOINABLE_MSG);
+      return;
+    }
     if (me) wasInPlayers = true;
     if (!me && playersLoaded) {
       // 관리자가 대기실에서 내보냈거나(접속 중이 아닐 때 내보내진 경우 포함) 내 정보가 없음
@@ -1761,7 +1934,8 @@ function startPlayerSession(code, playerId) {
       renderPlayerWaiting("게임 정보를 불러오는 중입니다...");
       return;
     }
-    renderPlayer(code, playerId, latestGame, latestPlayers, me);
+    const strayIds = new Set(strayPlayers(latestGame, latestPlayers).map((p) => p.id));
+    renderPlayer(code, playerId, latestGame, latestPlayers.filter((p) => !strayIds.has(p.id)), me);
   };
   playerRerenderFn = rerender;
 

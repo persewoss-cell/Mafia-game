@@ -921,3 +921,53 @@ body.theme-night .vote-warning { background: #e04848; }
 
 /* 낮 투표 때 학생 화면에도 아직 투표하지 않은 사람 명단을 보여준다. */
 .non-voter-list { margin: -4px 0 12px; font-weight: 600; }
+
+/* 관리자 대기실: 역할 구성(마피아 수 −/+ 조절) */
+.role-setup {
+  text-align: center;
+  margin: 0 0 14px;
+  padding: 12px;
+  border-radius: 14px;
+  background: rgba(0,0,0,0.04);
+}
+body.theme-night .role-setup { background: rgba(255,255,255,0.06); }
+.role-setup-mafia {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-weight: 700;
+}
+.role-setup-label { font-size: 1.1rem; }
+.role-setup-num { font-size: 1.3rem; font-weight: 800; min-width: 2.6em; }
+.role-step-btn {
+  width: 40px;
+  height: 40px;
+  border: none;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  font-size: 1.4rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+.role-step-btn:disabled { opacity: 0.35; cursor: default; }
+.role-reset-btn {
+  border: none;
+  border-radius: 10px;
+  padding: 6px 10px;
+  background: rgba(0,0,0,0.08);
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+/* 관리자 화면 전용: 마피아 팀 / 시민 팀 구분 제목 */
+.admin-team-label {
+  font-weight: 800;
+  font-size: 0.95rem;
+  margin: 4px 0 6px;
+}
+.admin-team-label.mafia { color: var(--mafia); }
+.admin-team-label.citizen { color: var(--text-sub); }
