@@ -971,3 +971,31 @@ body.theme-night .role-setup { background: rgba(255,255,255,0.06); }
 }
 .admin-team-label.mafia { color: var(--mafia); }
 .admin-team-label.citizen { color: var(--text-sub); }
+
+/* 첫 화면 [앱 설치] 버튼: 다른 버튼과 같은 모양에 초록색으로 구분하고, 앱 아이콘을 함께 보여준다. */
+.big-btn.install {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: #e9f8ef;
+  color: #1f8a55;
+  border: 2px solid #2fa66a;
+  box-shadow: none;
+}
+.big-btn.install:hover { background: #d6f2e1; }
+.big-btn.install[hidden] { display: none; }
+.install-btn-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  object-fit: contain;
+}
+.install-guide-icon { width: 72px; height: 72px; object-fit: contain; }
+.install-guide-steps {
+  text-align: left;
+  margin: 12px 0 20px;
+  padding-left: 22px;
+  line-height: 1.7;
+  color: var(--text-main);
+}

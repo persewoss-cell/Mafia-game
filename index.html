@@ -9,7 +9,11 @@
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
 <link rel="manifest" href="manifest.json" />
-<link rel="stylesheet" href="style.css?v=20261231-1" />
+<meta name="theme-color" content="#ff8a3d" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-title" content="마피아 게임" />
+<script src="install.js?v=20270101-1"></script>
+<link rel="stylesheet" href="style.css?v=20270101-1" />
 </head>
 <body>
 <script>
@@ -45,6 +49,9 @@
     <button class="big-btn" id="btnGoCreate">🛠️ 게임 만들기 (관리자)</button>
     <button class="big-btn secondary" id="btnGoJoin">🙋 게임 참가하기</button>
     <button class="big-btn tertiary" id="btnGoHowTo">📖 게임 방법</button>
+    <button class="big-btn install" id="btnInstallApp" type="button">
+      <img class="install-btn-icon" src="icons/app-icon.png" alt="" />앱 설치
+    </button>
   </section>
 
   <!-- 게임 방법 화면 -->
@@ -228,6 +235,6 @@
   onerror="showFatalError('Firebase 라이브러리를 불러오지 못했습니다. 인터넷 연결 또는 학교/기관 네트워크의 차단 설정을 확인해주세요. (firebase-firestore-compat.js 로드 실패)')"
 ></script>
 <script src="firebase-config.js" onerror="showFatalError('firebase-config.js 파일을 불러오지 못했습니다.')"></script>
-<script src="app.js?v=20261231-1" onerror="showFatalError('app.js 파일을 불러오지 못했습니다.')"></script>
+<script src="app.js?v=20270101-1" onerror="showFatalError('app.js 파일을 불러오지 못했습니다.')"></script>
 </body>
 </html>
